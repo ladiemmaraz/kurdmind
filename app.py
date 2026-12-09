@@ -1,6 +1,9 @@
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import urllib.parse
@@ -8,9 +11,18 @@ import urllib.request
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, jsonify, make_response, render_template_string, request
+
+from memory import build_memory_context, store_new_learnings
+
+try:
+    from google import genai
+except Exception:
+    genai = None
 
 app = Flask(__name__)
+
+
 def clean_bot_symbols(text: str) -> str:
     if not text:
         return ""
@@ -27,6 +39,13 @@ MAX_TASKS = 10
 TASK_INTERVAL_SECONDS = 600
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+genai_client = None
+if GEMINI_API_KEY and genai is not None:
+    try:
+        genai_client = genai.Client(api_key=GEMINI_API_KEY)
+    except Exception:
+        genai_client = None
 
 DEFAULT_STORE = {
     "learned_qa": {},
@@ -76,9 +95,18 @@ def load_store() -> dict:
         if isinstance(raw, dict):
             if isinstance(raw.get("learned_qa"), dict):
                 store["learned_qa"] = {
-                    str(k).strip(): (str(v.get("answer","")).strip() if isinstance(v, dict) else str(v).strip())
+                    str(k).strip(): (
+                        str(v.get("answer", "")).strip()
+                        if isinstance(v, dict)
+                        else str(v).strip()
+                    )
                     for k, v in raw["learned_qa"].items()
-                    if str(k).strip() and (str(v.get("answer","")).strip() if isinstance(v, dict) else str(v).strip())
+                    if str(k).strip()
+                    and (
+                        str(v.get("answer", "")).strip()
+                        if isinstance(v, dict)
+                        else str(v).strip()
+                    )
                 }
             if isinstance(raw.get("tasks"), list):
                 store["tasks"] = [
@@ -106,7 +134,7 @@ def save_store(store: dict) -> None:
         try:
             save_store_unlocked(store)
         except Exception:
-            DATA_FILE = pathlib.Path("/tmp/learned_data.json")
+            DATA_FILE = Path("/tmp/learned_data.json")
             save_store_unlocked(store)
 
 
@@ -182,7 +210,9 @@ def ask_gemini(prompt: str, lang: str = "ckb"):
             candidates = data.get("candidates") or []
             if candidates:
                 parts = (candidates[0].get("content") or {}).get("parts") or []
-                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                text = "".join(
+                    p.get("text", "") for p in parts if isinstance(p, dict)
+                ).strip()
                 if text:
                     return text
     except Exception:
@@ -202,12 +232,29 @@ def answer_query(message: str, learn_if_new: bool = True):
         save_store(store)
         return ans, f"یادگەی ناوخۆ ({score})"
 
-    gemini_ans = ask_gemini(message, lang=lang)
+    memory_context = ""
+    try:
+        memory_context = build_memory_context()
+    except Exception:
+        memory_context = ""
+
+    prompt_with_memory = (
+        f"{memory_context}\n\nپرسیاری بەکارهێنەر: {message}"
+        if memory_context
+        else message
+    )
+
+    gemini_ans = ask_gemini(prompt_with_memory, lang=lang)
     if gemini_ans:
         store["stats"]["gemini_hits"] += 1
         if learn_if_new and len(_normalize_text(message)) >= 3:
             store["learned_qa"][_normalize_text(message)] = gemini_ans
         save_store(store)
+        if learn_if_new and genai_client is not None:
+            try:
+                store_new_learnings(genai_client, GEMINI_MODEL, message, gemini_ans)
+            except Exception:
+                pass
         return gemini_ans, ""
 
     wiki_ans = search_wikipedia(message, lang=lang)
@@ -281,28 +328,51 @@ _scheduler_thread = threading.Thread(target=_scheduler_loop, daemon=True)
 _scheduler_thread.start()
 
 
+AUTH_SECRET = os.environ.get("AUTH_SECRET", "change-this-secret-key-in-render")
+AUTH_USERS = json.loads(
+    os.environ.get("AUTH_USERS_JSON", '{"admin": "neuron123"}')
+)
 
-import os, json, hmac, hashlib, secrets, time
-AUTH_SECRET=os.environ.get("AUTH_SECRET","change-this-secret-key-in-render")
-AUTH_USERS=json.loads(os.environ.get("AUTH_USERS_JSON","{\"admin\": \"neuron123\"}"))
+
 def make_token(u):
-    pl=f"{u}:{int(time.time())}:{secrets.token_hex(6)}"
-    return pl+"."+hmac.new(AUTH_SECRET.encode(),pl.encode(),hashlib.sha256).hexdigest()
+    pl = f"{u}:{int(time.time())}:{secrets.token_hex(6)}"
+    return (
+        pl
+        + "."
+        + hmac.new(AUTH_SECRET.encode(), pl.encode(), hashlib.sha256).hexdigest()
+    )
+
+
 def verify_token(t):
-    if not t or "." not in t: return None
-    pl,sig=t.rsplit(".",1)
-    if not hmac.compare_digest(sig,hmac.new(AUTH_SECRET.encode(),pl.encode(),hashlib.sha256).hexdigest()): return None
-    u=pl.split(":",1)[0]
+    if not t or "." not in t:
+        return None
+    pl, sig = t.rsplit(".", 1)
+    if not hmac.compare_digest(
+        sig, hmac.new(AUTH_SECRET.encode(), pl.encode(), hashlib.sha256).hexdigest()
+    ):
+        return None
+    u = pl.split(":", 1)[0]
     return u if u in AUTH_USERS else None
+
+
 def current_user():
-    from flask import request
-    a=request.headers.get("Authorization","")
-    tok=a[7:].strip() if a.startswith("Bearer ") else request.cookies.get("neuron_auth","")
+    a = request.headers.get("Authorization", "")
+    tok = (
+        a[7:].strip()
+        if a.startswith("Bearer ")
+        else request.cookies.get("neuron_auth", "")
+    )
     return verify_token(tok)
+
+
 def clean_reader_text(txt):
-    if not txt: return ""
-    t=re.sub(r"```[\w-]*\n?|```|#{1,6}\s*|\*\*|__|`|[-*_]{3,}","",str(txt))
-    return re.sub(r"\n{3,}","\n\n",t).strip()
+    if not txt:
+        return ""
+    t = re.sub(
+        r"```[\w-]*\n?|```|#{1,6}\s*|\*\*|__|`|[-*_]{3,}", "", str(txt)
+    )
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="ckb" dir="rtl">
@@ -311,7 +381,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>چاتبۆتی زیرەکی کوردی</title>
 <style>
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+- { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body { margin: 0; padding: 0; height: 100%; font-family: Tahoma, Arial, sans-serif; background: #0f172a; color: #f8fafc; overflow: hidden; }
 body { display: flex; justify-content: center; align-items: center; }
 .chat-container { width: 100%; max-width: 680px; height: 100dvh; max-height: 100dvh; background: #1e293b; display: flex; flex-direction: column; overflow: hidden; border: 1px solid #334155; }
@@ -390,28 +460,37 @@ checkSession();
 </script>
 </body>
 </html>"""
+
+
 @app.route("/")
 def index():
     return render_template_string(HTML_PAGE)
 
 
-
-@app.route("/api/auth/login",methods=["POST"])
+@app.route("/api/auth/login", methods=["POST"])
 def api_auth_login():
-    from flask import request,jsonify,make_response
-    d=request.get_json(silent=True) or {}
-    u,pw=str(d.get("username","")).strip(),str(d.get("password",""))
-    if u in AUTH_USERS and hmac.compare_digest(str(AUTH_USERS[u]),pw):
-        tok=make_token(u); resp=make_response(jsonify({"ok":True,"user":u,"token":tok}))
-        resp.set_cookie("neuron_auth",tok,httponly=True,samesite="Lax",path="/"); return resp
-    return jsonify({"ok":False,"message":"یوزەرنێم یان پاسوۆرد هەڵەیە."}),401
-@app.route("/api/auth/logout",methods=["POST"])
+    d = request.get_json(silent=True) or {}
+    u, pw = str(d.get("username", "")).strip(), str(d.get("password", ""))
+    if u in AUTH_USERS and hmac.compare_digest(str(AUTH_USERS[u]), pw):
+        tok = make_token(u)
+        resp = make_response(jsonify({"ok": True, "user": u, "token": tok}))
+        resp.set_cookie("neuron_auth", tok, httponly=True, samesite="Lax", path="/")
+        return resp
+    return jsonify({"ok": False, "message": "یوزەرنێم یان پاسوۆرد هەڵەیە."}), 401
+
+
+@app.route("/api/auth/logout", methods=["POST"])
 def api_auth_logout():
-    from flask import jsonify,make_response
-    resp=make_response(jsonify({"ok":True})); resp.delete_cookie("neuron_auth",path="/"); return resp
-@app.route("/api/auth/me",methods=["GET"])
+    resp = make_response(jsonify({"ok": True}))
+    resp.delete_cookie("neuron_auth", path="/")
+    return resp
+
+
+@app.route("/api/auth/me", methods=["GET"])
 def api_auth_me():
-    from flask import jsonify; u=current_user(); return jsonify({"authenticated":bool(u),"user":u or ""})
+    u = current_user()
+    return jsonify({"authenticated": bool(u), "user": u or ""})
+
 
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
@@ -429,8 +508,9 @@ def api_chat():
 @app.route("/api/tasks", methods=["GET", "POST", "DELETE"])
 def api_tasks():
     if not current_user():
-        from flask import jsonify
-        return jsonify({"message":"تەنها بەکارهێنەرانی چوونەژوورەوە دەتوانن ئەم کردارە بکەن."}),401
+        return jsonify(
+            {"message": "تەنها بەکارهێنەرانی چوونەژوورەوە دەتوانن ئەم کردارە بکەن."}
+        ), 401
     store = load_store()
     tasks = store.get("tasks", [])
     if request.method == "GET":
@@ -438,40 +518,66 @@ def api_tasks():
     if request.method == "DELETE":
         store["tasks"] = []
         save_store(store)
-        return jsonify({"tasks": [], "max_tasks": MAX_TASKS, "message": "هەموو ئەرکەکان سڕانەوە."})
+        return jsonify(
+            {
+                "tasks": [],
+                "max_tasks": MAX_TASKS,
+                "message": "هەموو ئەرکەکان سڕانەوە.",
+            }
+        )
 
     payload = request.get_json(silent=True) or {}
     new_task = str(payload.get("task") or "").strip()
     if not new_task:
         return jsonify({"message": "تکایە دەقی ئەرکەکە بنووسە."}), 400
     if len(tasks) >= MAX_TASKS:
-        return jsonify({"tasks": tasks, "max_tasks": MAX_TASKS, "message": f"تەنها دەتوانیت تا {MAX_TASKS} ئەرک دابنێیت."}), 400
+        return jsonify(
+            {
+                "tasks": tasks,
+                "max_tasks": MAX_TASKS,
+                "message": f"تەنها دەتوانیت تا {MAX_TASKS} ئەرک دابنێیت.",
+            }
+        ), 400
     tasks.append(new_task)
     store["tasks"] = tasks
     save_store(store)
-    return jsonify({"tasks": tasks, "max_tasks": MAX_TASKS, "message": f"ئەرک زیاد کرا ({len(tasks)}/{MAX_TASKS})."})
+    return jsonify(
+        {
+            "tasks": tasks,
+            "max_tasks": MAX_TASKS,
+            "message": f"ئەرک زیاد کرا ({len(tasks)}/{MAX_TASKS}).",
+        }
+    )
 
 
 @app.route("/api/tasks/run-now", methods=["POST"])
 def api_run_task_now():
     msg = run_single_task()
     store = load_store()
-    return jsonify({"message": msg, "tasks": store.get("tasks", []), "max_tasks": MAX_TASKS})
+    return jsonify(
+        {"message": msg, "tasks": store.get("tasks", []), "max_tasks": MAX_TASKS}
+    )
 
 
 @app.route("/api/stats", methods=["GET"])
 def api_stats():
     if not current_user():
-        from flask import jsonify
-        return jsonify({"message":"تەنها بەکارهێنەرانی چوونەژوورەوە دەتوانن ئەم کردارە بکەن."}),401
+        return jsonify(
+            {"message": "تەنها بەکارهێنەرانی چوونەژوورەوە دەتوانن ئەم کردارە بکەن."}
+        ), 401
     store = load_store()
-    return jsonify({"stats": store.get("stats", {}), "tasks_count": len(store.get("tasks", [])), "max_tasks": MAX_TASKS})
+    return jsonify(
+        {
+            "stats": store.get("stats", {}),
+            "tasks_count": len(store.get("tasks", [])),
+            "max_tasks": MAX_TASKS,
+        }
+    )
 
 
 @app.route("/api/teach", methods=["POST"])
 def api_teach():
     try:
-        from flask import request, jsonify
         d = request.get_json(silent=True) or {}
         q = str(d.get("question") or d.get("q") or "").strip()
         a = str(d.get("answer") or d.get("a") or "").strip()
@@ -481,12 +587,13 @@ def api_teach():
         if not isinstance(store, dict):
             store = {}
         qa = store.setdefault("learned_qa", {})
-        key = _normalize_text(q) if "_normalize_text" in globals() else q.lower().strip()
+        key = _normalize_text(q)
         qa[key] = a
         save_store(store)
         return jsonify({"ok": True, "message": "پاشەکەوت کرا."})
     except Exception as e:
         return jsonify({"ok": False, "message": f"هەڵە لە پاشەکەوتکردن: {e}"}), 500
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
